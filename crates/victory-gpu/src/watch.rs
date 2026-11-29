@@ -3603,18 +3603,19 @@ mod tests {
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {
-        // SAFETY: a fresh write-watched allocation, freed at the end.
+        // SAFETY: a fresh write-watched allocation at blocks of ours, freed at the end.
+        let base = mine((4 * PAGE).div_ceil(BLOCK));
         let p = unsafe {
             VirtualAlloc(
-                std::ptr::null(),
+                base as *const _,
                 4 * PAGE,
                 MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
                 PAGE_READWRITE,
             )
         } as usize;
-        assert_ne!(p, 0);
+        assert_eq!(p, base, "the block range this test keeps for itself is taken");
         let (start, end) = (p, p + 4 * PAGE);
-        // The journal may hold pages of another test's memory that was here.
+        // Nothing of ours has been written yet.
         let (none, before) = writes(start, end, false).expect("watched");
         assert!(before.iter().all(|&(_, w)| w < none), "{before:?}");
         // SAFETY: committed pages of ours.
@@ -3644,23 +3645,9 @@ mod tests {
     #[test]
     fn kernel_reads_into_guarded_blocks_after_opening() {
         use std::io::{Read, Seek, Write};
-        use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
-        };
-        // SAFETY: a pagefile section of two blocks, mapped read-write.
-        let view = unsafe {
-            let section = CreateFileMappingW(
-                -1isize as _,
-                std::ptr::null(),
-                PAGE_READWRITE,
-                0,
-                (2 * BLOCK) as u32,
-                std::ptr::null(),
-            );
-            assert!(!section.is_null());
-            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK).Value as usize
-        };
-        assert_ne!(view, 0);
+        use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        // (Two blocks of its own: see [`MINE`].)
+        let view = map_at(mine(2), 2 * BLOCK);
         assert!(guard(view, view + 2 * BLOCK).is_some()); // now read-only
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(b"from the disk").unwrap();
@@ -3684,8 +3671,7 @@ mod tests {
             guard(view, view + 2 * BLOCK),
             Some((view / PAGE..view / PAGE + 1).collect())
         );
-        // Before the view goes, as the runtime does: the address may be
-        // another test's the moment it is free.
+        // Before the view goes, as the runtime does.
         title_memory_unmapping(view, 2 * BLOCK);
         // SAFETY: our view.
         unsafe {
@@ -3836,16 +3822,9 @@ mod tests {
     /// begun to unmap: no note of it stays behind.
     #[test]
     fn nothing_is_guarded_between_our_forgetting_it_and_its_unmapping() {
-        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
-        // SAFETY: a pagefile section of a block, mapped read-write.
-        let view = unsafe {
-            let section =
-                CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, BLOCK as u32, std::ptr::null());
-            assert!(!section.is_null());
-            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BLOCK)
-        };
-        let at = view.Value as usize;
-        assert_ne!(at, 0);
+        use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+        // (A block of its own: see [`MINE`].)
+        let at = map_at(mine(1), BLOCK);
         assert!(writes(at, at + BLOCK, true).is_some());
         let changing = title_memory_remapping();
         title_memory_unmapping(at, BLOCK);
@@ -3856,7 +3835,7 @@ mod tests {
         }
         assert!(!published(at, at + BLOCK));
         // SAFETY: our view.
-        unsafe { UnmapViewOfFile(view) };
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut _ }) };
         drop(changing);
         assert!(!guards().left_alone(at / BLOCK));
     }
@@ -4010,7 +3989,7 @@ mod tests {
     fn writes_in_partly_committed_view_blocks_are_reported() {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFileEx,
             SEC_RESERVE, UnmapViewOfFile,
         };
 
@@ -4035,9 +4014,10 @@ mod tests {
                 std::ptr::null(),
             );
             assert!(!section.is_null());
-            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE);
+            let base = mine(SIZE.div_ceil(BLOCK));
+            let view = MapViewOfFileEx(section, FILE_MAP_WRITE, 0, 0, SIZE, base as *const _);
             CloseHandle(section);
-            assert!(!view.Value.is_null());
+            assert_eq!(view.Value as usize, base, "the block range this test keeps for itself is taken");
             View(view)
         };
         let start = view.0.Value as usize;
@@ -4078,16 +4058,17 @@ mod tests {
         // SAFETY: a fresh placeholder of three blocks and a pagefile
         // section of three; the middle block is mapped first.
         let (p, section) = unsafe {
+            let base = mine(3);
             let p = VirtualAlloc2(
                 GetCurrentProcess(),
-                std::ptr::null(),
+                base as *const _,
                 3 * BLOCK,
                 MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
                 PAGE_NOACCESS,
                 std::ptr::null_mut(),
                 0,
             ) as usize;
-            assert_ne!(p, 0);
+            assert_eq!(p, base, "the block range this test keeps for itself is taken");
             let section = CreateFileMappingW(
                 -1isize as _,
                 std::ptr::null(),
@@ -4170,16 +4151,17 @@ mod tests {
         // section of two; block 0 shows the section's first block, as the
         // runtime maps physical pages.
         let (p, section) = unsafe {
+            let base = mine(3);
             let p = VirtualAlloc2(
                 GetCurrentProcess(),
-                std::ptr::null(),
+                base as *const _,
                 3 * BLOCK,
                 MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
                 PAGE_NOACCESS,
                 std::ptr::null_mut(),
                 0,
             ) as usize;
-            assert_ne!(p, 0);
+            assert_eq!(p, base, "the block range this test keeps for itself is taken");
             let section = CreateFileMappingW(
                 -1isize as _,
                 std::ptr::null(),
@@ -4290,7 +4272,7 @@ mod tests {
     /// A fresh pagefile section of `bytes` mapped read-write at `base` (a
     /// slot of [`MINE`]); the view holds the section, the handle is closed,
     /// and the runtime is told nothing of it.
-    fn map_at(base: usize, bytes: usize) -> usize {
+    pub(super) fn map_at(base: usize, bytes: usize) -> usize {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, MapViewOfFileEx, FILE_MAP_WRITE, PAGE_READWRITE,
@@ -4380,7 +4362,7 @@ mod tests {
     fn a_view_in_the_books_alone_is_guarded_there() {
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS,
-            MapViewOfFile, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile, VirtualAlloc2,
+            MapViewOfFile3, MapViewOfFileEx, PAGE_NOACCESS, UnmapViewOfFile, VirtualAlloc2,
         };
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         const SIZE: usize = 2 * BLOCK;
@@ -4388,20 +4370,22 @@ mod tests {
         // SAFETY: a fresh placeholder of two blocks, and a pagefile section
         // of two with one view of the host's.
         let (soft, section, real) = unsafe {
+            let base = mine(SIZE.div_ceil(BLOCK));
             let soft = VirtualAlloc2(
                 GetCurrentProcess(),
-                std::ptr::null(),
+                base as *const _,
                 SIZE,
                 MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
                 PAGE_NOACCESS,
                 std::ptr::null_mut(),
                 0,
             ) as usize;
-            assert_ne!(soft, 0);
+            assert_eq!(soft, base, "the block range this test keeps for itself is taken");
             let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, SIZE as u32, std::ptr::null());
             assert!(!section.is_null());
-            let real = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE).Value as usize;
-            assert_ne!(real, 0);
+            let real_base = mine(SIZE.div_ceil(BLOCK));
+            let real = MapViewOfFileEx(section, FILE_MAP_WRITE, 0, 0, SIZE, real_base as *const _).Value as usize;
+            assert_eq!(real, real_base, "the block range this test keeps for itself is taken");
             (soft, section, real)
         };
         // As the runtime tells of them: the one in the books first known as
@@ -5244,8 +5228,9 @@ mod many_askers_tests {
             );
             crate::title_memory_section(section as usize, (PAGES * PAGE) as u64, true);
             let all = std::array::from_fn(|_| {
-                let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAGES * PAGE).Value as usize;
-                assert!(at != 0 && at.is_multiple_of(PAGE));
+                let base = super::tests::mine((PAGES * PAGE).div_ceil(super::BLOCK));
+                let at = MapViewOfFileEx(section, FILE_MAP_WRITE, 0, 0, PAGES * PAGE, base as *const _).Value as usize;
+                assert_eq!(at, base, "the block range this test keeps for itself is taken");
                 super::title_memory_remapped(at, PAGES * PAGE);
                 crate::title_memory_view(at, PAGES * PAGE, section as usize, 0);
                 at
@@ -5265,10 +5250,12 @@ mod many_askers_tests {
                         let (page, asked) = (round * 5 % PAGES, round % VIEWS);
                         // SAFETY (all): a view of one page of the section,
                         // this thread's alone.
+                        let base = super::tests::mine(1);
                         let one = unsafe {
-                            MapViewOfFile(section as _, FILE_MAP_WRITE, 0, (page * PAGE) as u32, PAGE).Value as usize
+                            MapViewOfFileEx(section as _, FILE_MAP_WRITE, 0, (page * PAGE) as u32, PAGE, base as *const _)
+                                .Value as usize
                         };
-                        assert_ne!(one, 0);
+                        assert_eq!(one, base, "the block range this test keeps for itself is taken");
                         super::title_memory_remapped(one, PAGE);
                         crate::title_memory_view(one, PAGE, section, (page * PAGE) as u64);
                         unsafe { ((one + THREADS * 8) as *mut u64).write_volatile(round as u64) };
@@ -5387,15 +5374,17 @@ mod many_askers_tests {
         const BLOCKS: usize = 8;
         // SAFETY (all): a placeholder and a section of our own, which stay.
         let (at, section) = unsafe {
+            let base = super::tests::mine((BLOCKS * PAGE).div_ceil(super::BLOCK));
             let at = VirtualAlloc2(
                 GetCurrentProcess(),
-                std::ptr::null(),
+                base as *const _,
                 BLOCKS * PAGE,
                 MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
                 PAGE_NOACCESS,
                 std::ptr::null_mut(),
                 0,
             ) as usize;
+            assert_eq!(at, base, "the block range this test keeps for itself is taken");
             let section =
                 CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (BLOCKS * PAGE) as u32, std::ptr::null());
             (at, section)
@@ -5475,15 +5464,17 @@ mod many_askers_tests {
         const BLOCKS: usize = 12;
         // SAFETY (all): a placeholder and a section of our own, which stay.
         let (at, section) = unsafe {
+            let base = super::tests::mine((BLOCKS * PAGE).div_ceil(super::BLOCK));
             let at = VirtualAlloc2(
                 GetCurrentProcess(),
-                std::ptr::null(),
+                base as *const _,
                 BLOCKS * PAGE,
                 MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
                 PAGE_NOACCESS,
                 std::ptr::null_mut(),
                 0,
             ) as usize;
+            assert_eq!(at, base, "the block range this test keeps for itself is taken");
             for block in 0..BLOCKS - 1 {
                 VirtualFree((at + block * PAGE) as *mut _, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
             }
@@ -5570,12 +5561,8 @@ mod many_askers_tests {
     /// or forgets it.
     #[test]
     fn bits_go_with_the_guard() {
-        // SAFETY: a view of a section of our own, which stays.
-        let at = unsafe {
-            let section =
-                CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (2 * PAGE) as u32, std::ptr::null());
-            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * PAGE).Value as usize
-        };
+        // (A block of its own: see [`MINE`].)
+        let at = super::tests::map_at(super::tests::mine((2 * PAGE).div_ceil(super::BLOCK)), 2 * PAGE);
         let end = at + 2 * PAGE;
         let takes: [&dyn Fn(); 4] = [
             &|| super::title_memory_remapped(at, PAGE),

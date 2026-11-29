@@ -194,8 +194,11 @@ Fix (test code only, no assertion changed): every view a test maps comes from `t
 `VirtualAlloc`s take their blocks from it. `two_views_at`/`drop_views_at` are gone: `MapViewOfFileEx` maps at those blocks directly,
 so `drop_views` tears down. After: 20 of 20 runs clean at 64 threads, 10 of 10 at the default, clippy clean both feature sets.
 
-Still mapping wherever the allocator puts them (same class; no failure in 40 runs after the fix):
-`kernel_reads_into_guarded_blocks_after_opening`, `nothing_is_guarded_between_our_forgetting_it_and_its_unmapping`,
-`other_memory_at_a_guarded_address_keeps_its_protection`, `writes_in_partly_committed_view_blocks_are_reported`,
-`a_view_in_the_books_alone_is_guarded_there`, `holes_are_known_until_the_runtime_tells`, `no_mapping_is_lost_between_askers`,
-`bits_go_with_the_guard`. Give those `mine` too if one of them flakes.
+Then every other test in the file that maps memory of its own took blocks of `MINE` too (2026-11-29, second pass): the kernel-read
+destinations, the change-of-mapping and `bits_go_with_the_guard` views, the reserved and partly committed section, the two placeholders
+of ranged asks, the placeholder of three with the view in the books beside it, and the `many_askers_tests` section views and pages.
+`map_at` is `pub(super)` for the sibling modules. No test in `watch.rs` now maps at an address the allocator chose: `MapViewOfFile` is
+gone from the file, and every `VirtualAlloc`/`VirtualAlloc2`/`MapViewOfFileEx` names blocks of `MINE`. A reservation has to be sized in
+blocks, by `bytes.div_ceil(BLOCK)`: one call that reserved a block and mapped two (`bits_go_with_the_guard`, `2 * PAGE`; PAGE is 64 KiB
+and BLOCK is PAGE) failed the first run until it reserved `(2 * PAGE).div_ceil(BLOCK)`. After: 20 of 20 runs clean at 64 threads, two
+full runs at the default, clippy clean both feature sets.
