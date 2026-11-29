@@ -169,3 +169,10 @@ Every game started or tested here — `victory.exe` and the title `game_scarlett
 the end of that same pass: `taskkill /F /T /IM victory.exe` (and the title), including after a refused,
 aborted or unfinished run. Never leave a title running while another cell, build or measurement begins, and
 never end a pass with one alive. Verified 2026-11-29: zero game-title processes were left running.
+
+## Baseline tree (2026-11-29 sync) — do not build the baseline from `main`
+The baseline above was measured on the local perf tree, preserved at branch `local/base-tree`
+(`d18eddc` = upstream v0.8.1 merged with `local/wip-20261129` `42670f1`); `target/release/victory.exe` is that
+tree's build. `main` is now the fork's remote main (`976f6c5`: upstream v0.8.1 + merged clippy + these records,
+no local wip) — it is the v0.8.1 reference (50.7 ms), never the baseline. Build and measure the baseline from
+`local/base-tree`, then compare cells back against the 43.8 line.
