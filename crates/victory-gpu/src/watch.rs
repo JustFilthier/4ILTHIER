@@ -4300,32 +4300,21 @@ mod tests {
         }
     }
 
-    /// [`two_views`], at `base`: a range this test reserves for itself, so no
+    /// [`two_views`], at `base`: a range this test keeps for itself, so no
     /// other test's memory has been at these blocks and the guards' notes of
     /// them (keyed by the block's number) can only be this test's own. The
     /// one section is mapped at both blocks, as two views of its pages.
     fn two_views_at(base: usize) -> (usize, usize, usize) {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, MapViewOfFile3, VirtualAlloc2, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
-            MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, PAGE_READWRITE,
+            CreateFileMappingW, MapViewOfFileEx, FILE_MAP_WRITE, PAGE_READWRITE,
         };
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
-        // SAFETY: a fresh placeholder of two blocks at `base`, a pagefile section of one, mapped once
-        // into each block.
+        // SAFETY: a fresh pagefile section of one block, mapped at both blocks
+        // of `base`; the views keep the section alive and the handle is closed
+        // by the caller.
         unsafe {
-            let p = VirtualAlloc2(
-                GetCurrentProcess(),
-                base as *const _,
-                2 * BLOCK,
-                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
-                PAGE_NOACCESS,
-                std::ptr::null_mut(),
-                0,
-            ) as usize;
-            assert_eq!(p, base, "the block range reserved for this test is taken");
-            assert_ne!(VirtualFree(p as *mut _, BLOCK, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
             let section = CreateFileMappingW(
-                -1isize as _,
+                INVALID_HANDLE_VALUE,
                 std::ptr::null(),
                 PAGE_READWRITE,
                 0,
@@ -4333,48 +4322,15 @@ mod tests {
                 std::ptr::null(),
             );
             assert!(!section.is_null());
-            for block in 0..2 {
-                let at = p + block * BLOCK;
-                let mapped = MapViewOfFile3(
-                    section,
-                    GetCurrentProcess(),
-                    at as *const _,
-                    0,
-                    BLOCK,
-                    MEM_REPLACE_PLACEHOLDER,
-                    PAGE_READWRITE,
-                    std::ptr::null_mut(),
-                    0,
-                );
-                assert_eq!(mapped.Value as usize, at);
+            let mut views = [0usize; 2];
+            for (block, view) in views.iter_mut().enumerate() {
+                let at = base + block * BLOCK;
+                *view = MapViewOfFileEx(section, FILE_MAP_WRITE, 0, 0, BLOCK, at as *const _).Value as usize;
+                assert_eq!(*view, at, "the block range this test keeps for itself is taken");
                 crate::inplace::title_memory_view(at, BLOCK, section as usize, 0);
             }
-            (section as usize, p, p + BLOCK)
+            (section as usize, views[0], views[1])
         }
-    }
-
-    /// [`two_views_at`]'s section closed and its two views unmapped (their
-    /// placeholders let go); the guard is told they are gone first.
-    fn drop_views_at(section: usize, base: usize) {
-        use windows_sys::Win32::System::Memory::{
-            UnmapViewOfFile2, VirtualFree, MEMORY_MAPPED_VIEW_ADDRESS, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
-        };
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
-        for block in 0..2 {
-            let at = base + block * BLOCK;
-            title_memory_remapped(at, BLOCK);
-            // SAFETY: a view mapped by `two_views_at`, and its placeholder.
-            unsafe {
-                UnmapViewOfFile2(
-                    GetCurrentProcess(),
-                    MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut _ },
-                    MEM_PRESERVE_PLACEHOLDER,
-                );
-                VirtualFree(at as *mut _, 0, MEM_RELEASE);
-            }
-        }
-        // SAFETY: the section's last reference.
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(section as *mut std::ffi::c_void) };
     }
 
     /// The section of [`two_views`] is closed and its views unmapped; the
@@ -4648,10 +4604,14 @@ mod tests {
         let page = |view: usize| view / PAGE;
         // Nothing was at these blocks before this test: not another test's memory, and nothing of
         // this test's own.
-        assert!(
-            !guards().opened.contains_key(&(one / BLOCK)) && !guards().opened.contains_key(&(two / BLOCK)),
-            "the guards' notes have a block this test has not touched"
-        );
+        // (One look under the lock: it is not to be asked for twice on a thread.)
+        {
+            let g = guards();
+            assert!(
+                !g.opened.contains_key(&(one / BLOCK)) && !g.opened.contains_key(&(two / BLOCK)),
+                "the guards' notes have a block this test has not touched"
+            );
+        }
         HOT_IN_TEST.set(KEEP);
         for view in [one, two, one, two] {
             assert!(writes(view, view + BLOCK, true).is_some());
@@ -4679,7 +4639,7 @@ mod tests {
         assert!(!writable(two) && !writable(one));
         assert_eq!(guard(two, two + BLOCK), Some(Vec::new()));
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
-        drop_views_at(section, BASE);
+        drop_views(section, &[one, two], BLOCK);
     }
 
     /// What is put in beside a guard is told at every view, once, and the
