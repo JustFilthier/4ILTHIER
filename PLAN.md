@@ -163,3 +163,9 @@ across the frame's ~39 flushes) is the lever, not bytes and not copy-back. Journ
 - Always `taskkill //F //T //IM victory.exe` at end. Never two instances.
 - Read: newest `%LOCALAPPDATA%\victory\logs\foxhound-*.log`, parse `ms/frame (… preparing: copies …)`,
   `inside the asking`, `ranges asked whether anything changed`.
+
+## Standing rule: close every game this project starts
+Every game started or tested here — `victory.exe` and the title `game_scarlett_master.exe` — is closed at
+the end of that same pass: `taskkill /F /T /IM victory.exe` (and the title), including after a refused,
+aborted or unfinished run. Never leave a title running while another cell, build or measurement begins, and
+never end a pass with one alive. Verified 2026-11-29: zero game-title processes were left running.
