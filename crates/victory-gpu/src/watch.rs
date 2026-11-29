@@ -3996,28 +3996,9 @@ mod tests {
     /// title code.
     #[test]
     fn a_block_guarded_before_we_were_told_of_its_view_can_be_written() {
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
-        };
-        // SAFETY: a pagefile section of two blocks, mapped read-write; the
-        // view holds it.
-        let view = unsafe {
-            let section = CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null(),
-                PAGE_READWRITE,
-                0,
-                (2 * BLOCK) as u32,
-                std::ptr::null(),
-            );
-            assert!(!section.is_null());
-            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK);
-            CloseHandle(section);
-            view
-        };
-        let at = view.Value as usize;
-        assert_ne!(at, 0);
+        use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+        // (Two blocks of its own: see [`MINE`].)
+        let at = map_at(mine(1), 2 * BLOCK);
         // The refresh, then the runtime's word.
         assert!(guard(at, at + 2 * BLOCK).is_some());
         assert!(!writable(at) && !writable(at + BLOCK));
@@ -4033,7 +4014,7 @@ mod tests {
         assert!(!writable(at));
         title_memory_unmapping(at, 2 * BLOCK);
         // SAFETY: our view.
-        unsafe { UnmapViewOfFile(view) };
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut _ }) };
     }
 
     #[test]
@@ -4270,6 +4251,18 @@ mod tests {
         }
     }
 
+    /// Blocks the tests of this file keep for themselves, two a test: the
+    /// guards' notes are keyed by the block's number (or by its address), so
+    /// a block some other test's memory has been at would bring that test's
+    /// notes of it into this one: a rest, a kernel write, a mapping going.
+    /// Below 8 TiB, which is as far as [`Bits`] has a bit of a block.
+    const MINE: usize = 0x0700_0000_0000;
+
+    /// [`MINE`]'s slot `n`: two blocks no other test's memory has been at.
+    const fn mine(n: usize) -> usize {
+        MINE + n * 2 * BLOCK
+    }
+
     /// A pagefile section mapped twice: two views of the same physical
     /// pages, the second left for the test; the section handle, the two
     /// addresses.
@@ -4300,10 +4293,37 @@ mod tests {
         }
     }
 
-    /// [`two_views`], at `base`: a range this test keeps for itself, so no
-    /// other test's memory has been at these blocks and the guards' notes of
-    /// them (keyed by the block's number) can only be this test's own. The
-    /// one section is mapped at both blocks, as two views of its pages.
+    /// A fresh pagefile section of `bytes` mapped read-write at `base` (a
+    /// slot of [`MINE`]); the view holds the section, the handle is closed,
+    /// and the runtime is told nothing of it.
+    fn map_at(base: usize, bytes: usize) -> usize {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MapViewOfFileEx, FILE_MAP_WRITE, PAGE_READWRITE,
+        };
+        // SAFETY: a fresh pagefile section, mapped at `base`; the view keeps it
+        // alive.
+        unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                bytes as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let view = MapViewOfFileEx(section, FILE_MAP_WRITE, 0, 0, bytes, base as *const _).Value as usize;
+            CloseHandle(section);
+            assert_eq!(view, base, "the block range this test keeps for itself is taken");
+            view
+        }
+    }
+
+    /// [`two_views`], at `base` (a slot of [`MINE`], see there): a range this
+    /// test keeps for itself, so the guards' notes of these blocks can only be
+    /// its own. The one section is mapped at both blocks, as two views of its
+    /// pages.
     fn two_views_at(base: usize) -> (usize, usize, usize) {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::System::Memory::{
@@ -4597,10 +4617,8 @@ mod tests {
     #[test]
     fn a_block_written_again_and_again_rests_longer() {
         const KEEP: std::time::Duration = std::time::Duration::from_millis(300);
-        /// This test's own block range: the guards' notes are keyed by block number, and another
-        /// test's fault at the same numbers would be settled into them as this block's.
-        const BASE: usize = 0x4000_0000_0000;
-        let (section, one, two) = two_views_at(BASE);
+        // (Two blocks of its own: the notes are keyed by block number, `MINE`.)
+        let (section, one, two) = two_views_at(mine(0));
         let page = |view: usize| view / PAGE;
         // Nothing was at these blocks before this test: not another test's memory, and nothing of
         // this test's own.
