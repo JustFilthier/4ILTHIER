@@ -176,3 +176,26 @@ The baseline above was measured on the local perf tree, preserved at branch `loc
 tree's build. `main` is now the fork's remote main (`976f6c5`: upstream v0.8.1 + merged clippy + these records,
 no local wip) — it is the v0.8.1 reference (50.7 ms), never the baseline. Build and measure the baseline from
 `local/base-tree`, then compare cells back against the 43.8 line.
+
+## Flaky watch tests: notes keyed by block number (2026-11-29)
+CI failed on a different `watch` test in each of three runs (`a_block_guarded_before_we_were_told_of_its_view_can_be_written` 4023,
+`a_refresh_leaves_open_what_the_kernel_is_writing` 3779, and before those `a_block_written_again_and_again_rests_longer`). Cause, read
+from the code: the guards' notes are keyed by block number (`Guards::{protected, clean, absent, held, aliased, opened}`, `BESIDE`,
+`PUBLISHED`, `OPENING`, `TOLD`) or by address (`kernel`, `changing`, `inplace::views`), and they outlive the mapping they are about.
+Tests map wherever the allocator puts them, so a block some other test's memory has been at carries that test's notes into this one: a
+rest (a block left writable), a kernel write (a block left open), a page shown elsewhere (the other view opened), a mapping going.
+
+Reproduction, before the fix: `cargo test -p victory-gpu --lib -- --test-threads=64` — 2 of 12 runs failed
+(`a_write_opens_the_view_it_goes_through`, `many_askers_tests::no_write_is_lost_when_faults_take_no_lock`); mid-fix, 1 of 20
+(`what_is_left_alone_is_no_known_hole`). Default parallelism passed those, so it is load that widens the window, not the assertions.
+
+Fix (test code only, no assertion changed): every view a test maps comes from `tests::mine(blocks)`, a bump allocator over
+`MINE = 0x0000_0700_0000_0000` that hands each block out once. `two_views` (16 tests), `map_at`, `placeholder` and the write-watched
+`VirtualAlloc`s take their blocks from it. `two_views_at`/`drop_views_at` are gone: `MapViewOfFileEx` maps at those blocks directly,
+so `drop_views` tears down. After: 20 of 20 runs clean at 64 threads, 10 of 10 at the default, clippy clean both feature sets.
+
+Still mapping wherever the allocator puts them (same class; no failure in 40 runs after the fix):
+`kernel_reads_into_guarded_blocks_after_opening`, `nothing_is_guarded_between_our_forgetting_it_and_its_unmapping`,
+`other_memory_at_a_guarded_address_keeps_its_protection`, `writes_in_partly_committed_view_blocks_are_reported`,
+`a_view_in_the_books_alone_is_guarded_there`, `holes_are_known_until_the_runtime_tells`, `no_mapping_is_lost_between_askers`,
+`bits_go_with_the_guard`. Give those `mine` too if one of them flakes.
