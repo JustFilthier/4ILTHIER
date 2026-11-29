@@ -4300,6 +4300,83 @@ mod tests {
         }
     }
 
+    /// [`two_views`], at `base`: a range this test reserves for itself, so no
+    /// other test's memory has been at these blocks and the guards' notes of
+    /// them (keyed by the block's number) can only be this test's own. The
+    /// one section is mapped at both blocks, as two views of its pages.
+    fn two_views_at(base: usize) -> (usize, usize, usize) {
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MapViewOfFile3, VirtualAlloc2, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+            MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, PAGE_READWRITE,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: a fresh placeholder of two blocks at `base`, a pagefile section of one, mapped once
+        // into each block.
+        unsafe {
+            let p = VirtualAlloc2(
+                GetCurrentProcess(),
+                base as *const _,
+                2 * BLOCK,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_eq!(p, base, "the block range reserved for this test is taken");
+            assert_ne!(VirtualFree(p as *mut _, BLOCK, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                BLOCK as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            for block in 0..2 {
+                let at = p + block * BLOCK;
+                let mapped = MapViewOfFile3(
+                    section,
+                    GetCurrentProcess(),
+                    at as *const _,
+                    0,
+                    BLOCK,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                );
+                assert_eq!(mapped.Value as usize, at);
+                crate::inplace::title_memory_view(at, BLOCK, section as usize, 0);
+            }
+            (section as usize, p, p + BLOCK)
+        }
+    }
+
+    /// [`two_views_at`]'s section closed and its two views unmapped (their
+    /// placeholders let go); the guard is told they are gone first.
+    fn drop_views_at(section: usize, base: usize) {
+        use windows_sys::Win32::System::Memory::{
+            UnmapViewOfFile2, VirtualFree, MEMORY_MAPPED_VIEW_ADDRESS, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        for block in 0..2 {
+            let at = base + block * BLOCK;
+            title_memory_remapped(at, BLOCK);
+            // SAFETY: a view mapped by `two_views_at`, and its placeholder.
+            unsafe {
+                UnmapViewOfFile2(
+                    GetCurrentProcess(),
+                    MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut _ },
+                    MEM_PRESERVE_PLACEHOLDER,
+                );
+                VirtualFree(at as *mut _, 0, MEM_RELEASE);
+            }
+        }
+        // SAFETY: the section's last reference.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(section as *mut std::ffi::c_void) };
+    }
+
     /// The section of [`two_views`] is closed and its views unmapped; the
     /// guard is told they are gone first.
     fn drop_views(section: usize, views: &[usize], bytes: usize) {
@@ -4564,16 +4641,22 @@ mod tests {
     #[test]
     fn a_block_written_again_and_again_rests_longer() {
         const KEEP: std::time::Duration = std::time::Duration::from_millis(300);
-        let (section, one, two) = two_views(BLOCK);
+        /// This test's own block range: the guards' notes are keyed by block number, and another
+        /// test's fault at the same numbers would be settled into them as this block's.
+        const BASE: usize = 0x4000_0000_0000;
+        let (section, one, two) = two_views_at(BASE);
         let page = |view: usize| view / PAGE;
+        // Nothing was at these blocks before this test: not another test's memory, and nothing of
+        // this test's own.
+        assert!(
+            !guards().opened.contains_key(&(one / BLOCK)) && !guards().opened.contains_key(&(two / BLOCK)),
+            "the guards' notes have a block this test has not touched"
+        );
         HOT_IN_TEST.set(KEEP);
         for view in [one, two, one, two] {
             assert!(writes(view, view + BLOCK, true).is_some());
         }
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
-        // (Not opened lately as far as the guards know: another test's
-        // memory may have been at the address.)
-        guards().opened.remove(&(two / BLOCK));
         // SAFETY (all): a view, opened by the handler.
         unsafe { ((two + 8) as *mut u8).write(1) };
         // The first time: guarded again at the next asking (no rest here).
@@ -4587,14 +4670,16 @@ mod tests {
             assert!(writable(two) && !writable(one), "no fault for the next write");
             unsafe { ((two + 8) as *mut u8).write(3) };
         }
-        std::thread::sleep(KEEP + std::time::Duration::from_millis(50));
+        // Well past the rest, not a whisker: a loaded machine's scheduling must not be what
+        // decides whether it has rested.
+        std::thread::sleep(KEEP + std::time::Duration::from_millis(250));
         HOT_IN_TEST.set(std::time::Duration::ZERO);
         assert_eq!(guard(two, two + BLOCK), Some(vec![page(two)]));
         assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
         assert!(!writable(two) && !writable(one));
         assert_eq!(guard(two, two + BLOCK), Some(Vec::new()));
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
-        drop_views(section, &[one, two], BLOCK);
+        drop_views_at(section, BASE);
     }
 
     /// What is put in beside a guard is told at every view, once, and the
