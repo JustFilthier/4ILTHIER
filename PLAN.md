@@ -202,3 +202,10 @@ gone from the file, and every `VirtualAlloc`/`VirtualAlloc2`/`MapViewOfFileEx` n
 blocks, by `bytes.div_ceil(BLOCK)`: one call that reserved a block and mapped two (`bits_go_with_the_guard`, `2 * PAGE`; PAGE is 64 KiB
 and BLOCK is PAGE) failed the first run until it reserved `(2 * PAGE).div_ceil(BLOCK)`. After: 20 of 20 runs clean at 64 threads, two
 full runs at the default, clippy clean both feature sets.
+
+## The non-copy preparing, split (2026-11-29, log foxhound-20261129-180312.log)
+Fills and the waited texture slots are now their own terms on the submitting thread's split line. At ~5.0k draws, 126 working
+samples: 20.2 ms of non-copy preparing = lists' steps 9.5 (refreshes 5.8, copies and fills 1.0, fills 0.1) + copies in the card's
+memory 3.5 + asking 2.7 + planning on the card 2.1 + title bytes under flights' writes 1.2 + sending 0.9 + heaps 0.3. The biggest
+term is the refresh lane, not fills (0.1), the heap pass (0.1) or the waited slots (0.0). Open lever 4's split is done; the lane to
+attack stays lever 1 (refresh range count / journal), with the card's copies second.

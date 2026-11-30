@@ -6232,7 +6232,11 @@ impl Host {
             }
             lists.push(list.list.cast().ok());
         }
+        // What the lists' steps fill (part 2 holds it with the refreshes and the copies):
+        // counted apart so the frame line can say which of the three it is.
+        let filling = std::time::Instant::now();
         batch.fill();
+        SPLIT[16].fetch_add(filling.elapsed().as_nanos() as u64, Ordering::Relaxed);
         stage.next("submit: the last refreshes");
         batch.flush();
         crate::watch::ask_once_end();
@@ -6287,8 +6291,11 @@ impl Host {
             crate::heap_marks::heaps_waited(heaps_began.elapsed().as_nanos() as u64);
         }
         // The slots that waited for a texture's host copy, before the
-        // lists that may read them run.
+        // lists that may read them run. Counted apart from the heaps' records
+        // above (part 15 holds both).
+        let waiting_slots = std::time::Instant::now();
         crate::descriptor::make_waiting();
+        SPLIT[17].fetch_add(waiting_slots.elapsed().as_nanos() as u64, Ordering::Relaxed);
         split.part(15);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
@@ -8392,7 +8399,7 @@ impl std::hash::Hasher for AddressHash {
 /// end, the wait for the heaps' records. In every build: some forty clock
 /// reads a submission, for the frame line's split of the submitting thread
 /// ([`submit_split_line`]).
-static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+static SPLIT: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atomic::AtomicU64::new(0) }; 18];
 
 /// Diagnostics, since the last frame-rate line, of the refreshes done in front of a submission's
 /// steps ([`Batch::refresh_front`]): the bytes of the one span each copy is refreshed over (its
@@ -8463,7 +8470,7 @@ impl Split {
 /// to the first number; refreshes and copies are inside the lists' steps),
 /// and its time after each sending.
 fn submit_split_line(frames: f64) {
-    let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+    let ms: [f64; 18] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
     let all: f64 = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15].iter().map(|&i| ms[i]).sum();
@@ -8478,7 +8485,7 @@ fn submit_split_line(frames: f64) {
          in the card's memory, {:.1} sending the lists (VICTORY_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the \
          submission lock, {:.1} planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is \
          swept; at the end {:.1} waiting for the heaps' records; after the sending {after:.1} (the flight noted, landed lists \
-         reset and given back)",
+         reset and given back); inside those: fills {fills:.1} ms, {slots:.1} ms making the texture slots that waited for their host copy",
         ms[0],
         ms[8],
         ms[1],
@@ -8500,6 +8507,8 @@ fn submit_split_line(frames: f64) {
         ms[13],
         ms[14],
         ms[15],
+        fills = ms[16],
+        slots = ms[17],
     );
     let [first, again] = [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if first + again > 0.0 {
